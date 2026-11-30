@@ -1,0 +1,23 @@
+const { chromium } = require('playwright');
+(async () => {
+  const b = await chromium.launch(); const p = await b.newPage({ viewport: { width: 1280, height: 900 } });
+  await p.goto('http://localhost:4173/'); const r = {};
+  const sw = p.getByRole('switch', { name: 'All lights' });
+  r.switchBefore = await sw.getAttribute('aria-checked'); await sw.click(); r.switchAfter = await sw.getAttribute('aria-checked');
+  r.devicesOnText = await p.locator('.top p').innerText();
+  const cb = p.getByRole('checkbox', { name: 'Away mode' });
+  await cb.focus(); await p.keyboard.press('Space'); r.selectAfterSpace = await cb.getAttribute('aria-checked');
+  await p.getByRole('button', { name: 'Sunset' }).click();
+  await p.getByRole('button', { name: 'Start scene' }).click(); await p.waitForTimeout(300);
+  r.toast = await p.locator('.toast').innerText(); r.caption = await p.locator('.hero__caption b').innerText();
+  await p.getByLabel('Find device').fill('kitchen'); await p.keyboard.press('Enter'); await p.waitForTimeout(200);
+  r.filtered = await p.locator('.device-list li b').allInnerTexts();
+  await p.getByRole('checkbox', { name: 'Only on' }).click();
+  r.filteredOnlyOn = await p.locator('.device-list li b').allInnerTexts();
+  await p.getByRole('button', { name: 'Climate' }).click();
+  await p.getByRole('button', { name: 'Raise temperature' }).click();
+  r.temp = await p.locator('.big-chip__num').innerText();
+  await p.getByRole('radio', { name: /28/ }).click(); r.tempAfterPreset = await p.locator('.big-chip__num').innerText();
+  await p.keyboard.press('Tab'); r.focusVisible = await p.evaluate(() => document.activeElement?.tagName);
+  console.log(JSON.stringify(r, null, 1)); await b.close();
+})();
