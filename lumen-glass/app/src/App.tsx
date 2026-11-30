@@ -15,6 +15,7 @@ import {
 } from "./glass";
 import { GlassBackground } from "./scene/GlassBackground";
 import { WeatherCard } from "./weather";
+import { CameraRail } from "./CameraRail";
 import "./App.css";
 
 const A = (p: string) => `${import.meta.env.BASE_URL}assets/${p}`;
@@ -84,6 +85,7 @@ export default function App() {
     <div className="app" style={{ "--scene-a": s.a, "--scene-b": s.b } as CSSProperties}>
       <div className="backdrop" aria-hidden="true" />
       <GlassBackground scene={applied} />
+      <CameraRail />
 
       <header className="top">
         <div>

@@ -11,6 +11,8 @@
  */
 import { useEffect, useRef } from "react";
 import * as THREE from "three";
+import { ORB_KEYS, ORB_PALETTES, ORB_PERIOD, orbFrag, orbVert } from "./orbs";
+import { CAMERA_COUNT, CAMERA_EVENT, CAMERA_GO_EVENT, poseAt } from "./cameras";
 
 // Shaders blend colors in display (sRGB) space, so keep hex values untouched.
 THREE.ColorManagement.enabled = false;
@@ -169,6 +171,8 @@ uniform vec4 uRect[${MAX_GLASS}];   // x, y (bottom-left, px), w, h
 uniform vec4 uGlass[${MAX_GLASS}];  // strength px, edge band px, frost px, chroma px
 uniform float uRadius[${MAX_GLASS}];
 uniform vec3 uSunDir2;
+uniform vec2 uTilt;    // camera / cursor tilt (-1..1): shifts what the glass bends
+uniform float uSpeed;  // camera speed: more dispersion while moving
 
 float sdRound(vec2 p, vec2 b, float r){ vec2 q = abs(p) - b + r; return length(max(q, 0.)) + min(max(q.x, q.y), 0.) - r; }
 
@@ -204,7 +208,11 @@ void main(){
       bend = pow(bend, 1.6);
       // thick-glass refraction: rim pixels look inward, centre is very slightly magnified
       vec2 off = -n * bend * G.x - p * 0.035;
-      vec2 ch = -n * bend * G.w + (p / max(half_, vec2(1.))) * G.w * 0.25;
+      // viewing angle follows the active camera + cursor: the bent image slides and the lens
+      // shifts toward the tilt, stronger at the rim (thick glass)
+      off += uTilt * G.x * (0.35 + 0.9 * bend);
+      float disp = 1. + uSpeed * 2.5;
+      vec2 ch = (-n * bend * G.w + (p / max(half_, vec2(1.))) * G.w * 0.25 + uTilt * G.w * 0.6) * disp;
       float fr = G.z * (0.6 + bend * 0.8);
       vec3 g;
       g.r = frost((frag + off - ch) / uRes, fr).r;
@@ -214,7 +222,7 @@ void main(){
       g = mix(g, vec3(1.), 0.05 + bend * 0.10);
       g *= vec3(0.99, 1.0, 1.02);
       // specular rim facing the sun, thin inner line on every edge
-      vec2 L = normalize(vec2(uSunDir2.x, 0.8));
+      vec2 L = normalize(vec2(uSunDir2.x * 0.4 + uTilt.x * 1.4, 0.8 + uTilt.y * 1.1));
       float spec = pow(max(dot(n, L), 0.), 6.) * bend;
       g += spec * 0.35;
       g += (1. - smoothstep(0., 2.5, depth)) * 0.18;
@@ -226,6 +234,9 @@ void main(){
 }`;
 
 /* ------------------------------------------------------------------ component */
+export type BgMode = "orbs" | "meadow";
+export const bgMode = (): BgMode => (new URLSearchParams(location.search).get("bg") === "meadow" ? "meadow" : "orbs");
+
 export function GlassBackground({ scene }: { scene: string }) {
   const host = useRef<HTMLDivElement>(null);
   const target = useRef(scene);
@@ -240,21 +251,47 @@ export function GlassBackground({ scene }: { scene: string }) {
     } catch {
       return; // CSS backdrop stays as the fallback
     }
+    const mode = bgMode();
+    const qs = new URLSearchParams(location.search);
+    const fixedTime = qs.has("bgTime") ? Number(qs.get("bgTime")) : null; // verification: freeze the loop
+    const fixedCam = qs.has("cam") ? Number(qs.get("cam")) - 1 : null;    // verification: pin a camera
     document.documentElement.classList.add("webgl-glass");
+    document.documentElement.dataset.bg = mode;
     const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
     const small = window.innerWidth < 700;
     renderer.setPixelRatio(Math.min(window.devicePixelRatio, small ? 1.5 : 1.25));
     renderer.outputColorSpace = THREE.LinearSRGBColorSpace; // shaders work in display space
     el.appendChild(renderer.domElement);
+    const col = (h: string) => new THREE.Color(h);
+    const disposables: { dispose(): void }[] = [];
 
+    /* ---------- scene A: glass orbs (default) */
+    const orbScene = new THREE.Scene();
+    const OP = ORB_PALETTES[target.current] ?? ORB_PALETTES.lagoon;
+    const k4 = (k: [{ cy: number; r: number }, { cy: number; r: number }]) => new THREE.Vector4(k[0].cy, k[0].r, k[1].cy, k[1].r);
+    const orbU = {
+      uRes: { value: new THREE.Vector2(1, 1) },
+      uTime: { value: fixedTime ?? 0 },
+      uPeriod: { value: ORB_PERIOD },
+      uCam: { value: new THREE.Vector4(0, 0.5, 0, 0) },
+      uBg: { value: col(OP.bg) }, uGlow: { value: col(OP.glow) }, uTop: { value: col(OP.top) }, uMid: { value: col(OP.mid) },
+      uSeed: { value: col(OP.seed) }, uBottom: { value: col(OP.bottom) }, uAccent: { value: col(OP.accent) },
+      kTop: { value: k4(ORB_KEYS.top) }, kTopRing: { value: k4(ORB_KEYS.topRing) }, kMid: { value: k4(ORB_KEYS.mid) },
+      kSeed: { value: k4(ORB_KEYS.seed) }, kBottom: { value: k4(ORB_KEYS.bottom) }, kBottomRing: { value: k4(ORB_KEYS.bottomRing) },
+    };
+    if (mode === "orbs") {
+      const g = new THREE.PlaneGeometry(2, 2);
+      disposables.push(g);
+      orbScene.add(new THREE.Mesh(g, new THREE.ShaderMaterial({ vertexShader: orbVert, fragmentShader: orbFrag, uniforms: orbU, depthTest: false, depthWrite: false })));
+    }
+
+    /* ---------- scene B: procedural meadow (?bg=meadow) */
     const scene3 = new THREE.Scene();
     const camera = new THREE.PerspectiveCamera(42, 1, 0.1, 3000);
     const base = new THREE.Vector3(0, 2.4, 10);
     const lookAt = new THREE.Vector3(6, 6, -120);
     camera.position.copy(base);
-
     const P = SKY[target.current] ?? SKY.lagoon;
-    const col = (h: string) => new THREE.Color(h);
     const shared = {
       uZenith: { value: col(P.zenith) },
       uHorizon: { value: col(P.horizon) },
@@ -268,52 +305,47 @@ export function GlassBackground({ scene }: { scene: string }) {
       uTime: { value: 0 },
       uWind: { value: new THREE.Vector2(0.8, -0.35) },
     };
-
-    // sky dome
-    const sky = new THREE.Mesh(
-      new THREE.SphereGeometry(1500, 48, 24),
-      new THREE.ShaderMaterial({ vertexShader: skyVert, fragmentShader: skyFrag, uniforms: shared, side: THREE.BackSide, depthWrite: false }),
-    );
-    sky.frustumCulled = false;
-    scene3.add(sky);
-
-    // terrain
-    const TW = 900, TD = 700, SX = 220, SZ = 260;
-    const tg = new THREE.PlaneGeometry(TW, TD, SX, SZ);
-    tg.rotateX(-Math.PI / 2);
-    tg.translate(0, 0, -TD / 2 + 20);
-    const pos = tg.attributes.position as THREE.BufferAttribute;
-    for (let i = 0; i < pos.count; i++) pos.setY(i, terrainHeight(pos.getX(i), pos.getZ(i)));
-    tg.computeVertexNormals();
-    scene3.add(new THREE.Mesh(tg, new THREE.ShaderMaterial({ vertexShader: groundVert, fragmentShader: groundFrag, uniforms: shared })));
-
-    // grass blades (instanced)
-    const COUNT = small ? 22000 : 52000;
-    const blade = new THREE.BufferGeometry();
-    blade.setAttribute("position", new THREE.Float32BufferAttribute([-0.5, 0, 0, 0.5, 0, 0, -0.5, 0.5, 0, 0.5, 0.5, 0, 0, 1, 0], 3));
-    blade.setIndex([0, 1, 2, 2, 1, 3, 2, 3, 4]);
-    const ig = new THREE.InstancedBufferGeometry();
-    ig.index = blade.index;
-    ig.attributes.position = blade.attributes.position;
-    const off = new Float32Array(COUNT * 3), prm = new Float32Array(COUNT * 4);
-    let rnd = 1234567;
-    const r = () => ((rnd = (rnd * 16807) % 2147483647) / 2147483647);
-    for (let i = 0; i < COUNT; i++) {
-      const z = 9 - 70 * Math.pow(r(), 1.7);
-      const spread = 14 + (9 - z) * 0.75;
-      const x = (r() * 2 - 1) * spread;
-      off.set([x, terrainHeight(x, z) - 0.02, z], i * 3);
-      prm.set([r() * Math.PI, 0.05 + r() * 0.05, 0.35 + r() * 0.55, 0.75 + r() * 0.4], i * 4);
+    if (mode === "meadow") {
+      const skyGeo = new THREE.SphereGeometry(1500, 48, 24);
+      const sky = new THREE.Mesh(skyGeo, new THREE.ShaderMaterial({ vertexShader: skyVert, fragmentShader: skyFrag, uniforms: shared, side: THREE.BackSide, depthWrite: false }));
+      sky.frustumCulled = false;
+      scene3.add(sky);
+      const TW = 900, TD = 700, SX = 220, SZ = 260;
+      const tg = new THREE.PlaneGeometry(TW, TD, SX, SZ);
+      tg.rotateX(-Math.PI / 2);
+      tg.translate(0, 0, -TD / 2 + 20);
+      const pos = tg.attributes.position as THREE.BufferAttribute;
+      for (let i = 0; i < pos.count; i++) pos.setY(i, terrainHeight(pos.getX(i), pos.getZ(i)));
+      tg.computeVertexNormals();
+      scene3.add(new THREE.Mesh(tg, new THREE.ShaderMaterial({ vertexShader: groundVert, fragmentShader: groundFrag, uniforms: shared })));
+      const COUNT = small ? 22000 : 52000;
+      const blade = new THREE.BufferGeometry();
+      blade.setAttribute("position", new THREE.Float32BufferAttribute([-0.5, 0, 0, 0.5, 0, 0, -0.5, 0.5, 0, 0.5, 0.5, 0, 0, 1, 0], 3));
+      blade.setIndex([0, 1, 2, 2, 1, 3, 2, 3, 4]);
+      const ig = new THREE.InstancedBufferGeometry();
+      ig.index = blade.index;
+      ig.attributes.position = blade.attributes.position;
+      const off = new Float32Array(COUNT * 3), prm = new Float32Array(COUNT * 4);
+      let rnd = 1234567;
+      const r = () => ((rnd = (rnd * 16807) % 2147483647) / 2147483647);
+      for (let i = 0; i < COUNT; i++) {
+        const z = 9 - 70 * Math.pow(r(), 1.7);
+        const spread = 14 + (9 - z) * 0.75;
+        const x = (r() * 2 - 1) * spread;
+        off.set([x, terrainHeight(x, z) - 0.02, z], i * 3);
+        prm.set([r() * Math.PI, 0.05 + r() * 0.05, 0.35 + r() * 0.55, 0.75 + r() * 0.4], i * 4);
+      }
+      ig.setAttribute("aOffset", new THREE.InstancedBufferAttribute(off, 3));
+      ig.setAttribute("aParams", new THREE.InstancedBufferAttribute(prm, 4));
+      ig.instanceCount = COUNT;
+      const grass = new THREE.Mesh(ig, new THREE.ShaderMaterial({ vertexShader: grassVert, fragmentShader: grassFrag, uniforms: shared, side: THREE.DoubleSide }));
+      grass.frustumCulled = false;
+      scene3.add(grass);
+      disposables.push(skyGeo, tg, ig, blade);
     }
-    ig.setAttribute("aOffset", new THREE.InstancedBufferAttribute(off, 3));
-    ig.setAttribute("aParams", new THREE.InstancedBufferAttribute(prm, 4));
-    ig.instanceCount = COUNT;
-    const grass = new THREE.Mesh(ig, new THREE.ShaderMaterial({ vertexShader: grassVert, fragmentShader: grassFrag, uniforms: shared, side: THREE.DoubleSide }));
-    grass.frustumCulled = false;
-    scene3.add(grass);
 
-    // composite pass
-    const rt = new THREE.WebGLRenderTarget(2, 2, { depthBuffer: true, samples: 4 });
+    /* ---------- composite pass (glass refraction) */
+    const rt = new THREE.WebGLRenderTarget(2, 2, { depthBuffer: mode === "meadow", samples: mode === "meadow" ? 4 : 0 });
     const comp = new THREE.ShaderMaterial({
       vertexShader: compVert,
       fragmentShader: compFrag,
@@ -325,12 +357,16 @@ export function GlassBackground({ scene }: { scene: string }) {
         uGlass: { value: Array.from({ length: MAX_GLASS }, () => new THREE.Vector4()) },
         uRadius: { value: new Array(MAX_GLASS).fill(0) },
         uSunDir2: { value: shared.uSunDir.value },
+        uTilt: { value: new THREE.Vector2() },
+        uSpeed: { value: 0 },
       },
       depthTest: false,
       depthWrite: false,
     });
     const quadScene = new THREE.Scene();
-    quadScene.add(new THREE.Mesh(new THREE.PlaneGeometry(2, 2), comp));
+    const quadGeo = new THREE.PlaneGeometry(2, 2);
+    disposables.push(quadGeo, rt);
+    quadScene.add(new THREE.Mesh(quadGeo, comp));
     const quadCam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
 
     const resize = () => {
@@ -342,16 +378,28 @@ export function GlassBackground({ scene }: { scene: string }) {
       camera.fov = w < 700 ? 58 : 42;
       camera.updateProjectionMatrix();
       const pr = renderer.getPixelRatio();
-      rt.setSize(Math.floor(w * pr), Math.floor(h * pr));
-      comp.uniforms.uRes.value.set(Math.floor(w * pr), Math.floor(h * pr));
+      const W = Math.floor(w * pr), H = Math.floor(h * pr);
+      rt.setSize(W, H);
+      comp.uniforms.uRes.value.set(W, H);
+      orbU.uRes.value.set(W, H);
     };
     resize();
     window.addEventListener("resize", resize);
 
-    // pointer parallax + scroll dolly
+    /* ---------- 20-camera rig: scroll walks the stations, cursor orbits locally */
     const pointer = new THREE.Vector2(0, 0), eased = new THREE.Vector2(0, 0);
     const onMove = (e: PointerEvent) => pointer.set((e.clientX / window.innerWidth) * 2 - 1, (e.clientY / window.innerHeight) * 2 - 1);
     window.addEventListener("pointermove", onMove, { passive: true });
+    const scrollMax = () => Math.max(0, document.documentElement.scrollHeight - window.innerHeight);
+    let u = fixedCam ?? 0, manualU = fixedCam ?? 0, lastIdx = -1;
+    const prevPose = new THREE.Vector4(...poseAt(u));
+    const onGo = (e: Event) => {
+      const idx = Math.min(CAMERA_COUNT - 1, Math.max(0, (e as CustomEvent<{ index: number }>).detail.index));
+      const sm = scrollMax();
+      if (sm > 150) window.scrollTo({ top: (idx / (CAMERA_COUNT - 1)) * sm, behavior: reduced ? "auto" : "smooth" });
+      manualU = idx;
+    };
+    window.addEventListener(CAMERA_GO_EVENT, onGo);
 
     const radiusCache = new WeakMap<Element, number>();
     const syncGlass = () => {
@@ -374,10 +422,17 @@ export function GlassBackground({ scene }: { scene: string }) {
       comp.uniforms.uCount.value = n;
     };
 
-    // preset blending
+    // palette / sky blending (frame-rate independent)
     const blendTo = (dt: number) => {
+      const k = reduced ? 1 : 1 - Math.exp(-dt * 2.6);
+      if (mode === "orbs") {
+        const T = ORB_PALETTES[target.current] ?? ORB_PALETTES.lagoon;
+        orbU.uBg.value.lerp(col(T.bg), k); orbU.uGlow.value.lerp(col(T.glow), k); orbU.uTop.value.lerp(col(T.top), k);
+        orbU.uMid.value.lerp(col(T.mid), k); orbU.uSeed.value.lerp(col(T.seed), k); orbU.uBottom.value.lerp(col(T.bottom), k);
+        orbU.uAccent.value.lerp(col(T.accent), k);
+        return;
+      }
       const T = SKY[target.current] ?? SKY.lagoon;
-      const k = reduced ? 1 : 1 - Math.exp(-dt * 2.6); // ~1 s settle, frame-rate independent
       shared.uZenith.value.lerp(col(T.zenith), k);
       shared.uHorizon.value.lerp(col(T.horizon), k);
       shared.uSun.value.lerp(col(T.sun), k);
@@ -394,7 +449,7 @@ export function GlassBackground({ scene }: { scene: string }) {
       if (!running) return;
       const dt = Math.min(0.05, (now - last) / 1000);
       last = now;
-      if (!reduced) shared.uTime.value += dt;
+      if (!reduced && fixedTime === null) { shared.uTime.value += dt; orbU.uTime.value += dt; }
       blendTo(dt);
       eased.lerp(pointer, reduced ? 0 : 1 - Math.exp(-dt * 2.5));
       // adaptive quality: drop resolution on slow GPUs
@@ -404,11 +459,36 @@ export function GlassBackground({ scene }: { scene: string }) {
         resize();
         slow = 0;
       }
-      const scroll = Math.min(window.scrollY, 1200);
-      camera.position.set(base.x + eased.x * 1.6, base.y - eased.y * 0.5 + scroll * 0.0012, base.z - scroll * 0.006);
-      camera.lookAt(lookAt.x + eased.x * 3, lookAt.y - eased.y * 2, lookAt.z);
-      renderer.setRenderTarget(rt);
-      renderer.render(scene3, camera);
+
+      // which camera: scroll progress when the page scrolls, otherwise the rail selection
+      const sm = scrollMax();
+      let targetU = manualU;
+      if (fixedCam === null && sm > 150) { targetU = (window.scrollY / sm) * (CAMERA_COUNT - 1); manualU = targetU; }
+      u += (targetU - u) * (reduced ? 1 : 1 - Math.exp(-dt * 3.2));
+      const idx = Math.round(u);
+      if (idx !== lastIdx) { lastIdx = idx; window.dispatchEvent(new CustomEvent(CAMERA_EVENT, { detail: { index: idx, u } })); }
+      const [cx, cy, cz, roll] = poseAt(u);
+      const pose = new THREE.Vector4(cx + eased.x * 0.06, cy + eased.y * 0.04, cz, roll + eased.x * 0.02);
+      const vel = Math.hypot(pose.x - prevPose.x, pose.y - prevPose.y, pose.z - prevPose.z) / Math.max(dt, 1e-3);
+      comp.uniforms.uSpeed.value += (Math.min(vel * 0.6, 1) - comp.uniforms.uSpeed.value) * 0.2;
+      // glass tilt: where the camera looks from (pose offset) + cursor
+      comp.uniforms.uTilt.value.set(
+        THREE.MathUtils.clamp((pose.x) * 2.2 + Math.sin(pose.w) * 1.5, -1, 1),
+        THREE.MathUtils.clamp(-(pose.y - 0.5) * 2.6 - pose.z * 0.8, -1, 1),
+      );
+      prevPose.copy(pose);
+
+      if (mode === "orbs") {
+        orbU.uCam.value.copy(pose);
+        renderer.setRenderTarget(rt);
+        renderer.render(orbScene, quadCam);
+      } else {
+        camera.position.set(base.x + pose.x * 18, base.y - (pose.y - 0.5) * 12, base.z + pose.z * 22);
+        camera.up.set(Math.sin(pose.w), Math.cos(pose.w), 0);
+        camera.lookAt(lookAt.x + pose.x * 40, lookAt.y - (pose.y - 0.5) * 40, lookAt.z);
+        renderer.setRenderTarget(rt);
+        renderer.render(scene3, camera);
+      }
       renderer.setRenderTarget(null);
       syncGlass();
       renderer.render(quadScene, quadCam);
@@ -429,10 +509,10 @@ export function GlassBackground({ scene }: { scene: string }) {
       cancelAnimationFrame(raf);
       window.removeEventListener("resize", resize);
       window.removeEventListener("pointermove", onMove);
+      window.removeEventListener(CAMERA_GO_EVENT, onGo);
       document.removeEventListener("visibilitychange", onVis);
       document.documentElement.classList.remove("webgl-glass");
-      rt.dispose();
-      tg.dispose(); ig.dispose(); blade.dispose();
+      disposables.forEach((d) => d.dispose());
       renderer.dispose();
       renderer.domElement.remove();
     };
